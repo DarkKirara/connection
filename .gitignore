@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.venv/
+# Never commit the shared secret or saved jobs
+secret
+secret.txt
+jobs.json
+.env
