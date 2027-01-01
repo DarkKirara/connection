@@ -22,6 +22,20 @@ LLAMA = ("127.0.0.1", int(os.environ.get("HIVE_LLAMA_PORT", "8080")))
 LLAMA_KEY = os.environ.get("HIVE_LLAMA_KEY", "").strip()  # only ever sent to this computer
 # ComfyUI's usual port, then the one its older desktop app used.
 COMFYUI_PORTS = [int(p) for p in os.environ.get("HIVE_COMFYUI_PORT", "8188,8000").split(",")]
+# What ComfyUI's own Wan 2.2 14B text-to-video template installs, by model folder.
+WAN = "wan2.2"
+WAN_FILES = {
+    "diffusion_models": [
+        "wan2.2_t2v_high_noise_14B_fp8_scaled.safetensors",
+        "wan2.2_t2v_low_noise_14B_fp8_scaled.safetensors",
+    ],
+    "loras": [
+        "wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors",
+        "wan2.2_t2v_lightx2v_4steps_lora_v1.1_low_noise.safetensors",
+    ],
+    "text_encoders": ["umt5_xxl_fp8_e4m3fn_scaled.safetensors"],
+    "vae": ["wan_2.1_vae.safetensors"],
+}
 JOB_TIMEOUT = 3600  # seconds
 
 
@@ -151,15 +165,15 @@ def _comfyui(method: str, path: str, body: dict | None = None) -> bytes:
 
 def _comfyui_address() -> tuple[str, int]:
     for port in COMFYUI_PORTS:
-        if _checkpoints(port) is not None:
+        if _comfyui_files(port, "checkpoints") is not None:
             return ("127.0.0.1", port)
     raise JobError("ComfyUI is not running on this computer.")
 
 
-def _checkpoints(port: int) -> list[str] | None:
-    """ComfyUI's image models, or None if what answers at this port is not ComfyUI."""
+def _comfyui_files(port: int, folder: str) -> list[str] | None:
+    """A model folder's files, or None if what answers at this port is not ComfyUI."""
     try:
-        status, content = _local(("127.0.0.1", port), "GET", "/models/checkpoints", None, 5)
+        status, content = _local(("127.0.0.1", port), "GET", f"/models/{folder}", None, 5)
         names = json.loads(content) if status == 200 else None
     except (OSError, http.client.HTTPException, ValueError):
         return None
@@ -168,17 +182,53 @@ def _checkpoints(port: int) -> list[str] | None:
 
 
 def _comfyui_models() -> list[str]:
+    """The image models, best first. Wan 2.2 is several files, offered as one model."""
     for port in COMFYUI_PORTS:
-        if (names := _checkpoints(port)) is not None:
-            return names
+        if (names := _comfyui_files(port, "checkpoints")) is not None:
+            has_wan = all(
+                set(files) <= set(_comfyui_files(port, folder) or [])
+                for folder, files in WAN_FILES.items()
+            )
+            return [WAN, *names] if has_wan else names
     return []
 
 
 def comfyui_image(params: dict) -> Output:
     """Make one picture in this computer's own ComfyUI, then free the memory."""
+    if "model" in params:
+        model = _text(params, "model")
+    elif models := _comfyui_models():
+        model = models[0]
+    else:
+        raise JobError("ComfyUI is not running on this computer, or has no image model.")
     seed = _whole(params, "seed", random.getrandbits(32), 0, 2**64 - 1)
-    steps = {  # ComfyUI's standard text-to-image workflow. ["4", 1] is output 1 of step 4.
-        "4": ("CheckpointLoaderSimple", {"ckpt_name": _text(params, "model")}),
+    steps = _wan_steps(params, seed) if model == WAN else _checkpoint_steps(params, model, seed)
+    workflow = {key: {"class_type": kind, "inputs": values} for key, (kind, values) in steps.items()}
+    try:
+        job_id = json.loads(_comfyui("POST", "/prompt", {"prompt": workflow}))["prompt_id"]
+        outputs = _comfyui_wait(job_id)
+        pictures = [image for output in outputs.values() for image in output.get("images", [])]
+        if not pictures:
+            raise JobError("ComfyUI finished without making a picture.")
+        files = []
+        for picture in pictures:
+            where = {key: picture[key] for key in ("filename", "subfolder", "type")}
+            files.append(("png", _comfyui("GET", f"/view?{urlencode(where)}")))
+        return Output({"model": model, "seed": seed}, files)
+    finally:
+        try:
+            _comfyui("POST", "/free", {"unload_models": True, "free_memory": True})
+        except (OSError, http.client.HTTPException, JobError):
+            pass  # the picture matters more than the tidying up
+
+
+# The workflows. ["4", 1] is output 1 of step 4.
+
+
+def _checkpoint_steps(params: dict, model: str, seed: int) -> dict[str, tuple[str, dict]]:
+    """ComfyUI's standard text-to-image workflow, for a model that is a single file."""
+    return {
+        "4": ("CheckpointLoaderSimple", {"ckpt_name": model}),
         "5": ("EmptyLatentImage", {
             "width": _whole(params, "width", 1024, 64, 4096) // 8 * 8,
             "height": _whole(params, "height", 1024, 64, 4096) // 8 * 8,
@@ -196,23 +246,53 @@ def comfyui_image(params: dict) -> Output:
         "8": ("VAEDecode", {"samples": ["3", 0], "vae": ["4", 2]}),
         "9": ("SaveImage", {"images": ["8", 0], "filename_prefix": "hive"}),
     }
-    workflow = {key: {"class_type": kind, "inputs": values} for key, (kind, values) in steps.items()}
-    try:
-        job_id = json.loads(_comfyui("POST", "/prompt", {"prompt": workflow}))["prompt_id"]
-        outputs = _comfyui_wait(job_id)
-        pictures = [image for output in outputs.values() for image in output.get("images", [])]
-        if not pictures:
-            raise JobError("ComfyUI finished without making a picture.")
-        files = []
-        for picture in pictures:
-            where = {key: picture[key] for key in ("filename", "subfolder", "type")}
-            files.append(("png", _comfyui("GET", f"/view?{urlencode(where)}")))
-        return Output({"seed": seed}, files)
-    finally:
-        try:
-            _comfyui("POST", "/free", {"unload_models": True, "free_memory": True})
-        except (OSError, http.client.HTTPException, JobError):
-            pass  # the picture matters more than the tidying up
+
+
+def _wan_steps(params: dict, seed: int) -> dict[str, tuple[str, dict]]:
+    """One frame of Wan 2.2 14B video. One model lays the picture out, a second adds detail."""
+    if unused := {"avoid", "steps", "cfg"} & params.keys():
+        raise JobError(f"Wan 2.2 in its fast mode can't use {' or '.join(sorted(unused))}.")
+    high, low = WAN_FILES["diffusion_models"]
+    high_speed, low_speed = WAN_FILES["loras"]
+    sampling = {
+        "steps": 8, "cfg": 1.0, "sampler_name": "euler", "scheduler": "simple",
+        "positive": ["4", 0], "negative": ["5", 0],
+    }
+    return {
+        "1": ("CLIPLoader", {
+            "clip_name": WAN_FILES["text_encoders"][0], "type": "wan", "device": "default",
+        }),
+        "2": ("VAELoader", {"vae_name": WAN_FILES["vae"][0]}),
+        "3": ("EmptyHunyuanLatentVideo", {
+            "width": _whole(params, "width", 1024, 64, 2048) // 16 * 16,
+            "height": _whole(params, "height", 1024, 64, 2048) // 16 * 16,
+            "length": 1, "batch_size": 1,
+        }),
+        "4": ("CLIPTextEncode", {"clip": ["1", 0], "text": _text(params, "prompt")}),
+        "5": ("CLIPTextEncode", {"clip": ["1", 0], "text": ""}),
+        "6": ("UNETLoader", {"unet_name": high, "weight_dtype": "default"}),
+        "7": ("UNETLoader", {"unet_name": low, "weight_dtype": "default"}),
+        "8": ("LoraLoaderModelOnly", {
+            "model": ["6", 0], "lora_name": high_speed, "strength_model": 1.0,
+        }),
+        "9": ("LoraLoaderModelOnly", {
+            "model": ["7", 0], "lora_name": low_speed, "strength_model": 1.0,
+        }),
+        "10": ("ModelSamplingSD3", {"model": ["8", 0], "shift": 5.0}),
+        "11": ("ModelSamplingSD3", {"model": ["9", 0], "shift": 5.0}),
+        "12": ("KSamplerAdvanced", {
+            **sampling, "model": ["10", 0], "latent_image": ["3", 0],
+            "add_noise": "enable", "noise_seed": seed,
+            "start_at_step": 0, "end_at_step": 4, "return_with_leftover_noise": "enable",
+        }),
+        "13": ("KSamplerAdvanced", {
+            **sampling, "model": ["11", 0], "latent_image": ["12", 0],
+            "add_noise": "disable", "noise_seed": 0,
+            "start_at_step": 4, "end_at_step": 10000, "return_with_leftover_noise": "disable",
+        }),
+        "14": ("VAEDecode", {"samples": ["13", 0], "vae": ["2", 0]}),
+        "15": ("SaveImage", {"images": ["14", 0], "filename_prefix": "hive"}),
+    }
 
 
 def _comfyui_wait(job_id: str, every: float = 1) -> dict:
@@ -248,5 +328,5 @@ def offered_jobs() -> dict[str, dict[str, list]]:
     if models := _llama_models():
         offered["llama-chat"] = {"model": [None, *models]}  # None: a job need not name one
     if models := _comfyui_models():
-        offered["comfyui-image"] = {"model": models}
+        offered["comfyui-image"] = {"model": [None, *models]}
     return offered

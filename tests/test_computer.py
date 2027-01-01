@@ -79,12 +79,13 @@ class FakeComfyUI(FakeOllama):
         url = urlsplit(self.path)
         if url.path == "/models/checkpoints":
             self._send(200, ["sdxl.safetensors", "broken.safetensors"])
+        elif url.path.startswith("/models/"):
+            self._send(200, self.server.wan.get(url.path.split("/")[2], []))
         elif url.path == "/history/job-1":
             self.server.looks += 1
             if self.server.looks < 2:
                 return self._send(200, {})
-            model = self.server.workflow["4"]["inputs"]["ckpt_name"]
-            if model == "broken.safetensors":
+            if self.server.workflow["4"]["inputs"].get("ckpt_name") == "broken.safetensors":
                 messages = [["execution_start", {}],
                             ["execution_error", {"exception_message": "out of memory"}]]
                 status = {"status_str": "error", "completed": False, "messages": messages}
@@ -103,7 +104,7 @@ class FakeComfyUI(FakeOllama):
             self.server.freed = asked
             return self._send(200, None)
         self.server.workflow, self.server.looks = asked["prompt"], 0
-        if asked["prompt"]["6"]["inputs"]["text"] == "refuse":
+        if asked["prompt"]["6"]["inputs"].get("text") == "refuse":
             return self._send(400, {"error": {"message": "bad workflow"}, "node_errors": {}})
         self._send(200, {"prompt_id": "job-1", "number": 1})
 
@@ -151,6 +152,7 @@ class JobsTest(unittest.TestCase):
 
     def comfyui(self):
         server = self.serve(FakeComfyUI)
+        server.wan = {}
         jobs.COMFYUI_PORTS = [1, server.server_port]  # nothing answers at the first
         return server
 
@@ -181,19 +183,37 @@ class JobsTest(unittest.TestCase):
     def test_comfyui_makes_a_picture(self):
         server = self.comfyui()
         self.assertEqual(jobs.offered_jobs()["comfyui-image"],
-                         {"model": ["sdxl.safetensors", "broken.safetensors"]})
+                         {"model": [None, "sdxl.safetensors", "broken.safetensors"]})
         with mock.patch("hive.jobs.time.sleep"):
             made = jobs.comfyui_image({"model": "sdxl.safetensors", "prompt": "a cat",
                                        "width": "770", "seed": "5"})
-        self.assertEqual(made.result, {"seed": 5})
+        self.assertEqual(made.result, {"model": "sdxl.safetensors", "seed": 5})
         self.assertEqual(made.files, [("png", b'"picture"')])
         self.assertEqual(server.workflow["6"]["inputs"]["text"], "a cat")
         self.assertEqual(server.workflow["5"]["inputs"]["width"], 768)
         self.assertEqual(server.freed, {"unload_models": True, "free_memory": True})
-        for node in server.workflow.values():  # every link leads to a step that exists
+        self.assert_links_work(server.workflow)
+
+    def assert_links_work(self, workflow):
+        for node in workflow.values():
             for value in node["inputs"].values():
                 if isinstance(value, list):
-                    self.assertIn(value[0], server.workflow)
+                    self.assertIn(value[0], workflow)
+
+    def test_comfyui_uses_wan_when_all_its_files_are_there(self):
+        server = self.comfyui()
+        server.wan = {**jobs.WAN_FILES, "vae": []}
+        self.assertNotIn("wan2.2", jobs.offered_jobs()["comfyui-image"]["model"])
+        server.wan = jobs.WAN_FILES
+        self.assertEqual(jobs.offered_jobs()["comfyui-image"]["model"][:2], [None, "wan2.2"])
+        with mock.patch("hive.jobs.time.sleep"):
+            made = jobs.comfyui_image({"prompt": "a cat", "seed": "5"})
+            with self.assertRaisesRegex(jobs.JobError, "can't use avoid or steps"):
+                jobs.comfyui_image({"prompt": "a cat", "avoid": "dogs", "steps": "9"})
+        self.assertEqual(made.result, {"model": "wan2.2", "seed": 5})
+        self.assertEqual(server.workflow["4"]["inputs"]["text"], "a cat")
+        self.assertEqual(server.workflow["12"]["inputs"]["noise_seed"], 5)
+        self.assert_links_work(server.workflow)
 
     def test_comfyui_problems_are_explained(self):
         server = self.comfyui()

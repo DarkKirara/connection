@@ -44,7 +44,7 @@ Add `--hub http://HUB-ADDRESS:8765` to each of these, or set `HIVE_HUB` to that 
     python -m hive submit ping --wait
     python -m hive submit llama-chat --wait --param prompt="Hello"
     python -m hive submit ollama-generate --vram 20GB --wait --param model=MODEL --param prompt="Hello"
-    python -m hive submit comfyui-image --vram 10GB --save pictures --param model=MODEL --param prompt="A lighthouse at dusk"
+    python -m hive submit comfyui-image --save pictures --param prompt="A lighthouse at dusk"
     python -m hive job JOB-ID
     python -m hive cancel JOB-ID
 
@@ -56,19 +56,25 @@ nowhere waits, and `status` says why.
 | `ping` | Answers with the computer's name. Good for a first test. |
 | `llama-chat` | Asks the model already loaded in that computer's llama.cpp server (`llama-server`), and leaves it loaded. Leave out `--vram`, because the model already has its memory. Set `HIVE_LLAMA_PORT` before starting the worker if the server isn't on port 8080. If the server needs an API key, set `HIVE_LLAMA_KEY` to it on that computer. The key is never sent to the hub. |
 | `ollama-generate` | Asks a model in that computer's own [Ollama](https://ollama.com). It goes only to computers that have the model, and the model is unloaded afterwards. |
-| `comfyui-image` | Makes a picture in that computer's own [ComfyUI](https://www.comfy.org/download) and sends it back. It goes only to computers that have the model. |
+| `comfyui-image` | Makes a picture in that computer's own [ComfyUI](https://www.comfy.org/download) and sends it back. It goes only to computers where ComfyUI is open and has the model. |
 
 ### Pictures
 
-On each computer that should make pictures, install ComfyUI, put an image model in its
-`models/checkpoints` folder ([ComfyUI's guide](https://docs.comfy.org/get_started/first_generation)
-has one to start with), and keep ComfyUI open. The worker notices within 30 seconds.
-`--param model=` is the model's file name.
+On each computer that should make pictures, install ComfyUI and keep it open. The worker notices
+within 30 seconds. It can use either of these:
 
-Besides `model` and `prompt` you can set `avoid` (what should not be in the picture), `width`
-and `height` (1024 unless set; use 512 for Stable Diffusion 1.5), `steps`, `cfg` and `seed`.
-`--save` puts the picture in a folder on the computer you ask from. It works only with models
-that come as one checkpoint file, such as SDXL, and not for video yet.
+- **Wan 2.2 14B**, if ComfyUI's own "Wan 2.2 14B Text to Video" template works there, including
+  its fast mode. The hub uses those same files to make a single frame, and calls it `wan2.2`.
+- **Any image model that is one file**, such as SDXL, in ComfyUI's `models/checkpoints` folder.
+  Its name is the file name.
+
+It picks Wan 2.2 if it's there, or else the first file. Use `--param model=` to choose. You can
+also set `width`, `height` (1024 unless set) and `seed`, and for single-file models `avoid` (what
+should not be in the picture), `steps` and `cfg`. Stable Diffusion 1.5 needs 512 by 512.
+
+`--save` puts the picture in a folder on the computer you ask from. Add `--vram` only if more than
+one computer has ComfyUI. Models that you left loaded in ComfyUI count as used memory, so a job
+that asks for a lot would wait for you to unload them. Video isn't supported yet.
 
 If the worker doesn't find ComfyUI, set `HIVE_COMFYUI_PORT` to the port in ComfyUI's address.
 
