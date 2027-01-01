@@ -71,9 +71,15 @@ within 30 seconds. It can use any of these:
 - **Any image model that is one file**, such as SDXL, in ComfyUI's `models/checkpoints` folder.
   Its name is the file name.
 
-It picks the first of these that it finds. Use `--param model=` to choose. You can
-also set `width`, `height` (1024 unless set) and `seed`, `steps` for all but Wan 2.2, and for
-single-file models `avoid` (what should not be in the picture) and `cfg`. Stable Diffusion 1.5 needs 512 by 512.
+It picks the first of these that it finds. Use `--param model=` to choose. These can be set too:
+
+| Setting | Works with | Unless you set it |
+| --- | --- | --- |
+| `width`, `height` | all | 1536 by 1024 for FLUX.2, otherwise 1024 by 1024 (use 512 for Stable Diffusion 1.5) |
+| `seed` | all | random |
+| `steps` | all but Wan 2.2 | 50 for FLUX.2, otherwise 20 |
+| `guidance` | FLUX.2 | 4; lower follows the description less strictly |
+| `cfg`, `avoid` (what should not be in the picture) | single-file models | 7, nothing |
 
 `--save` puts the picture in a folder on the computer you ask from. Add `--vram` only if more than
 one computer has ComfyUI. Models that you left loaded in ComfyUI count as used memory, so a job

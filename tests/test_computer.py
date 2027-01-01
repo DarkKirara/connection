@@ -226,7 +226,13 @@ class JobsTest(unittest.TestCase):
             self.assertEqual(made.result, {"model": "flux.2-dev", "seed": 5})
             self.assertEqual(server.workflow["4"]["inputs"]["text"], "a cat")
             self.assertEqual(server.workflow["7"]["inputs"]["noise_seed"], 5)
-            self.assertEqual(server.workflow["9"]["inputs"]["width"], 768)
+            self.assertEqual(server.workflow["9"]["inputs"],
+                             {"steps": 50, "width": 768, "height": 1024})
+            jobs.comfyui_image({"prompt": "a cat", "guidance": "2.5"})
+            self.assertEqual(server.workflow["5"]["inputs"]["guidance"], 2.5)
+            for wrong in ("much", "nan", "99"):
+                with self.assertRaisesRegex(jobs.JobError, "guidance"):
+                    jobs.comfyui_image({"prompt": "a cat", "guidance": wrong})
             self.assert_links_work(server.workflow)
             made = jobs.comfyui_image({"prompt": "a cat", "model": "wan2.2"})
             self.assertEqual(made.result["model"], "wan2.2")

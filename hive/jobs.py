@@ -73,6 +73,16 @@ def _whole(params: dict, name: str, default: int, low: int, high: int) -> int:
     return value
 
 
+def _number(params: dict, name: str, default: float, low: float, high: float) -> float:
+    try:
+        value = float(params.get(name, default))
+    except (TypeError, ValueError):
+        value = low - 1
+    if not low <= value <= high:
+        raise JobError(f"'{name}' must be a number from {low} to {high}.")
+    return value
+
+
 def _local(
     address: tuple[str, int],
     method: str,
@@ -266,9 +276,10 @@ def _refuse(params: dict, model: str, *names: str) -> None:
 
 
 def _flux_steps(params: dict, seed: int) -> dict[str, tuple[str, dict]]:
+    """Its makers' own settings: 50 steps, guidance 4, and steps spaced by picture size."""
     _refuse(params, FLUX, "avoid", "cfg")
     size = {
-        "width": _whole(params, "width", 1024, 64, 2048) // 16 * 16,
+        "width": _whole(params, "width", 1536, 64, 2048) // 16 * 16,
         "height": _whole(params, "height", 1024, 64, 2048) // 16 * 16,
     }
     return {
@@ -280,11 +291,11 @@ def _flux_steps(params: dict, seed: int) -> dict[str, tuple[str, dict]]:
             "unet_name": FLUX_FILES["diffusion_models"][0], "weight_dtype": "default",
         }),
         "4": ("CLIPTextEncode", {"clip": ["1", 0], "text": _text(params, "prompt")}),
-        "5": ("FluxGuidance", {"conditioning": ["4", 0], "guidance": 4.0}),
+        "5": ("FluxGuidance", {"conditioning": ["4", 0], "guidance": _number(params, "guidance", 4, 1, 10)}),
         "6": ("BasicGuider", {"model": ["3", 0], "conditioning": ["5", 0]}),
         "7": ("RandomNoise", {"noise_seed": seed}),
         "8": ("KSamplerSelect", {"sampler_name": "euler"}),
-        "9": ("Flux2Scheduler", {"steps": _whole(params, "steps", 20, 1, 100), **size}),
+        "9": ("Flux2Scheduler", {"steps": _whole(params, "steps", 50, 1, 100), **size}),
         "10": ("EmptyFlux2LatentImage", {**size, "batch_size": 1}),
         "11": ("SamplerCustomAdvanced", {
             "noise": ["7", 0], "guider": ["6", 0], "sampler": ["8", 0],
