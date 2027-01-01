@@ -42,6 +42,7 @@ Add `--hub http://HUB-ADDRESS:8765` to each of these, or set `HIVE_HUB` to that 
 
     python -m hive status
     python -m hive submit ping --wait
+    python -m hive submit llama-chat --wait --param prompt="Hello"
     python -m hive submit ollama-generate --vram 20GB --wait --param model=MODEL --param prompt="Hello"
     python -m hive submit comfyui-image --vram 10GB --save pictures --param model=MODEL --param prompt="A lighthouse at dusk"
     python -m hive job JOB-ID
@@ -53,6 +54,7 @@ nowhere waits, and `status` says why.
 | Job type | What it does |
 | --- | --- |
 | `ping` | Answers with the computer's name. Good for a first test. |
+| `llama-chat` | Asks the model already loaded in that computer's llama.cpp server (`llama-server`), and leaves it loaded. Leave out `--vram`, because the model already has its memory. Set `HIVE_LLAMA_PORT` before starting the worker if the server isn't on port 8080. A server that needs an API key won't work yet. |
 | `ollama-generate` | Asks a model in that computer's own [Ollama](https://ollama.com). It goes only to computers that have the model, and the model is unloaded afterwards. |
 | `comfyui-image` | Makes a picture in that computer's own [ComfyUI](https://www.comfy.org/download) and sends it back. It goes only to computers that have the model. |
 

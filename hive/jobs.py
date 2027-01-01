@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from urllib.parse import urlencode
 
 OLLAMA = ("127.0.0.1", 11434)
+LLAMA = ("127.0.0.1", int(os.environ.get("HIVE_LLAMA_PORT", "8080")))
 # ComfyUI's usual port, then the one its older desktop app used.
 COMFYUI_PORTS = [int(p) for p in os.environ.get("HIVE_COMFYUI_PORT", "8188,8000").split(",")]
 JOB_TIMEOUT = 3600  # seconds
@@ -96,6 +97,37 @@ def _ollama_models() -> list[str]:
         return []  # Ollama is not installed or not running
     # Ollama treats "name" and "name:latest" as the same model.
     return names + [n.removesuffix(":latest") for n in names if n.endswith(":latest")]
+
+
+def _llama(method: str, path: str, body: dict | None = None, timeout: float = 5) -> dict:
+    status, content = _local(LLAMA, method, path, body, timeout)
+    try:
+        reply = json.loads(content)
+    except ValueError:
+        raise JobError(f"llama.cpp gave an answer that makes no sense ({status}).") from None
+    if status != 200:
+        error = reply.get("error") if isinstance(reply, dict) else None
+        reason = error.get("message") if isinstance(error, dict) else f"error {status}"
+        raise JobError(f"llama.cpp said: {reason}")
+    return reply
+
+
+def llama_chat(params: dict) -> dict:
+    """Ask the model that llama.cpp's server already has loaded here, and leave it loaded."""
+    body: dict = {"messages": [{"role": "user", "content": _text(params, "prompt")}]}
+    if "model" in params:
+        body["model"] = _text(params, "model")
+    choice = _llama("POST", "/v1/chat/completions", body, timeout=JOB_TIMEOUT)["choices"][0]
+    return {"response": choice["message"]["content"], "ended": choice["finish_reason"]}
+
+
+def _llama_models() -> list[str]:
+    try:
+        models = _llama("GET", "/v1/models")["data"]
+        # Other apps use this port and address too, but don't say that they are llama.cpp.
+        return [model["id"] for model in models if model["owned_by"] == "llamacpp"]
+    except (OSError, http.client.HTTPException, LookupError, TypeError, JobError):
+        return []
 
 
 def _comfyui(method: str, path: str, body: dict | None = None) -> bytes:
@@ -195,15 +227,18 @@ def _comfyui_wait(job_id: str, every: float = 1) -> dict:
 HANDLERS: dict[str, Callable[[dict], object]] = {
     "ping": ping,
     "ollama-generate": ollama_generate,
+    "llama-chat": llama_chat,
     "comfyui-image": comfyui_image,
 }
 
 
-def offered_jobs() -> dict[str, dict[str, list[str]]]:
+def offered_jobs() -> dict[str, dict[str, list]]:
     """What this computer can do now, with the allowed values of limited parameters."""
-    offered: dict[str, dict[str, list[str]]] = {"ping": {}}
+    offered: dict[str, dict[str, list]] = {"ping": {}}
     if models := _ollama_models():
         offered["ollama-generate"] = {"model": models}
+    if models := _llama_models():
+        offered["llama-chat"] = {"model": [None, *models]}  # None: a job need not name one
     if models := _comfyui_models():
         offered["comfyui-image"] = {"model": models}
     return offered

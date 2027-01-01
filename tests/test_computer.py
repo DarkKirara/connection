@@ -12,6 +12,7 @@ from hive import jobs
 from hive.auth import load_secret, save_secret
 from hive.cli import parse_size
 from hive.machine import parse_nvidia_smi, read_gpus, read_ram
+from hive.scheduler import Job, Worker
 
 
 class MachineTest(unittest.TestCase):
@@ -107,21 +108,56 @@ class FakeComfyUI(FakeOllama):
         self._send(200, {"prompt_id": "job-1", "number": 1})
 
 
+class FakeLlama(FakeOllama):
+    owner = "llamacpp"
+
+    def do_GET(self):
+        self._send(200, {"object": "list", "data": [{"id": "qwen.gguf", "owned_by": self.owner}]})
+
+    def do_POST(self):
+        asked = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        question = asked["messages"][0]["content"]
+        if question == "too long":
+            return self._send(400, {"error": {"code": 400, "message": "exceeds the context"}})
+        message = {"role": "assistant", "content": f"{question}!", "reasoning_content": "hmm"}
+        self._send(200, {"choices": [{"message": message, "finish_reason": "stop"}]})
+
+
 class JobsTest(unittest.TestCase):
     def setUp(self):
         # Never touch apps that really run on the computer doing the tests.
-        for name, value in (("OLLAMA", ("127.0.0.1", 1)), ("COMFYUI_PORTS", [])):
+        for name, value in (("OLLAMA", ("127.0.0.1", 1)), ("LLAMA", ("127.0.0.1", 1)),
+                            ("COMFYUI_PORTS", [])):
             patch = mock.patch.object(jobs, name, value)
             patch.start()
             self.addCleanup(patch.stop)
 
-    def comfyui(self):
-        server = HTTPServer(("127.0.0.1", 0), FakeComfyUI)
+    def serve(self, app):
+        server = HTTPServer(("127.0.0.1", 0), app)
         threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
+        return server
+
+    def comfyui(self):
+        server = self.serve(FakeComfyUI)
         jobs.COMFYUI_PORTS = [1, server.server_port]  # nothing answers at the first
         return server
+
+    def test_llama_answers_with_the_model_it_has_loaded(self):
+        jobs.LLAMA = self.serve(FakeLlama).server_address
+        offers = jobs.offered_jobs()
+        worker = Worker("a", "1", [], {"total": 0, "free": 0}, offers, 0)
+        for params, fits in (({}, True), ({"model": "qwen.gguf"}, True), ({"model": "x"}, False)):
+            self.assertEqual(worker.can_do(Job("llama-chat", params)), fits, params)
+        self.assertEqual(jobs.llama_chat({"prompt": "hi"}), {"response": "hi!", "ended": "stop"})
+        with self.assertRaisesRegex(jobs.JobError, "exceeds the context"):
+            jobs.llama_chat({"prompt": "too long"})
+
+    def test_another_app_on_the_same_port_is_not_taken_for_llama(self):
+        jobs.LLAMA = self.serve(FakeLlama).server_address
+        with mock.patch.object(FakeLlama, "owner", "someone"):
+            self.assertEqual(jobs.offered_jobs(), {"ping": {}})
 
     def test_comfyui_makes_a_picture(self):
         server = self.comfyui()
@@ -158,10 +194,7 @@ class JobsTest(unittest.TestCase):
             jobs.comfyui_image(good)
 
     def test_ollama(self):
-        server = HTTPServer(("127.0.0.1", 0), FakeOllama)
-        threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
+        server = self.serve(FakeOllama)
         with mock.patch.object(jobs, "OLLAMA", server.server_address):
             self.assertEqual(jobs.offered_jobs()["ollama-generate"],
                              {"model": ["tiny:latest", "big:70b", "tiny"]})
@@ -176,5 +209,6 @@ class JobsTest(unittest.TestCase):
 
     def test_every_offered_job_has_a_handler(self):
         with (mock.patch.object(jobs, "_ollama_models", return_value=["m"]),
+              mock.patch.object(jobs, "_llama_models", return_value=["m"]),
               mock.patch.object(jobs, "_comfyui_models", return_value=["m"])):
             self.assertEqual(set(jobs.offered_jobs()), set(jobs.HANDLERS))

@@ -96,7 +96,7 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("status", parents=[remote], help="show the computers and the jobs")
 
     submit = commands.add_parser("submit", parents=[remote], help="send a job")
-    submit.add_argument("type", help="ping, ollama-generate or comfyui-image")
+    submit.add_argument("type", help="ping, llama-chat, ollama-generate or comfyui-image")
     submit.add_argument("--param", type=parse_param, action="append", default=[],
                         metavar="NAME=VALUE")
     submit.add_argument("--vram", type=parse_size, default=0, help="video memory needed, e.g. 20GB")
