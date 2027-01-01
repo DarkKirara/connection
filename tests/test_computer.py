@@ -200,42 +200,25 @@ class JobsTest(unittest.TestCase):
                 if isinstance(value, list):
                     self.assertIn(value[0], workflow)
 
-    def test_comfyui_uses_wan_when_all_its_files_are_there(self):
+    def test_comfyui_prefers_z_image_when_all_its_files_are_there(self):
         server = self.comfyui()
-        server.folders = {**jobs.WAN_FILES, "vae": []}
-        self.assertNotIn("wan2.2", jobs.offered_jobs()["comfyui-image"]["model"])
-        server.folders = jobs.WAN_FILES
-        self.assertEqual(jobs.offered_jobs()["comfyui-image"]["model"][:2], [None, "wan2.2"])
-        with mock.patch("hive.jobs.time.sleep"):
-            made = jobs.comfyui_image({"prompt": "a cat", "seed": "5"})
-            with self.assertRaisesRegex(jobs.JobError, "can't use avoid or steps"):
-                jobs.comfyui_image({"prompt": "a cat", "avoid": "dogs", "steps": "9"})
-        self.assertEqual(made.result, {"model": "wan2.2", "seed": 5})
-        self.assertEqual(server.workflow["4"]["inputs"]["text"], "a cat")
-        self.assertEqual(server.workflow["12"]["inputs"]["noise_seed"], 5)
-        self.assert_links_work(server.workflow)
-
-    def test_comfyui_prefers_flux_but_can_still_be_told_to_use_wan(self):
-        server = self.comfyui()
-        server.folders = {folder: jobs.WAN_FILES.get(folder, []) + jobs.FLUX_FILES.get(folder, [])
-                          for folder in {*jobs.WAN_FILES, *jobs.FLUX_FILES}}
-        self.assertEqual(jobs.offered_jobs()["comfyui-image"]["model"][:3],
-                         [None, "flux.2-dev", "wan2.2"])
+        server.folders = {**jobs.Z_IMAGE_FILES, "vae": []}
+        self.assertNotIn("z-image-turbo", jobs.offered_jobs()["comfyui-image"]["model"])
+        server.folders = jobs.Z_IMAGE_FILES
+        self.assertEqual(jobs.offered_jobs()["comfyui-image"]["model"],
+                         [None, "z-image-turbo", "sdxl.safetensors", "broken.safetensors"])
         with mock.patch("hive.jobs.time.sleep"):
             made = jobs.comfyui_image({"prompt": "a cat", "seed": "5", "width": "770"})
-            self.assertEqual(made.result, {"model": "flux.2-dev", "seed": 5})
+            self.assertEqual(made.result, {"model": "z-image-turbo", "seed": 5})
             self.assertEqual(server.workflow["4"]["inputs"]["text"], "a cat")
-            self.assertEqual(server.workflow["7"]["inputs"]["noise_seed"], 5)
-            self.assertEqual(server.workflow["9"]["inputs"],
-                             {"steps": 50, "width": 768, "height": 1024})
-            jobs.comfyui_image({"prompt": "a cat", "guidance": "2.5"})
-            self.assertEqual(server.workflow["5"]["inputs"]["guidance"], 2.5)
-            for wrong in ("much", "nan", "99"):
-                with self.assertRaisesRegex(jobs.JobError, "guidance"):
-                    jobs.comfyui_image({"prompt": "a cat", "guidance": wrong})
+            self.assertEqual(server.workflow["6"]["inputs"]["width"], 768)
+            self.assertEqual(server.workflow["8"]["inputs"]["seed"], 5)
             self.assert_links_work(server.workflow)
-            made = jobs.comfyui_image({"prompt": "a cat", "model": "wan2.2"})
-            self.assertEqual(made.result["model"], "wan2.2")
+            jobs.comfyui_image({"prompt": "a cat"})
+            size = server.workflow["6"]["inputs"]
+            self.assertEqual((size["width"], size["height"]), (1536, 1024))
+            with self.assertRaisesRegex(jobs.JobError, "can't use avoid or steps"):
+                jobs.comfyui_image({"prompt": "a cat", "avoid": "dogs", "steps": "9"})
 
     def test_comfyui_problems_are_explained(self):
         server = self.comfyui()

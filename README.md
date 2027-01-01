@@ -61,29 +61,25 @@ nowhere waits, and `status` says why.
 ### Pictures
 
 On each computer that should make pictures, install ComfyUI and keep it open. The worker notices
-within 30 seconds. It can use any of these:
+within 30 seconds. It can use either of these:
 
-- **FLUX.2 dev**, called `flux.2-dev`. It needs `flux2_dev_fp8mixed.safetensors` in ComfyUI's
-  `models/diffusion_models` folder, `mistral_3_small_flux2_fp8.safetensors` in `text_encoders` and
-  `flux2-vae.safetensors` in `vae`. Its licence is for non-commercial use.
-- **Wan 2.2 14B**, if ComfyUI's own "Wan 2.2 14B Text to Video" template works there, including
-  its fast mode. The hub uses those same files to make a single frame, and calls it `wan2.2`.
+- **Z-Image Turbo**, called `z-image-turbo`, if the files from ComfyUI's own
+  [Z-Image Turbo template](https://docs.comfy.org/tutorials/image/z-image/z-image-turbo) are there.
 - **Any image model that is one file**, such as SDXL, in ComfyUI's `models/checkpoints` folder.
   Its name is the file name.
 
-It picks the first of these that it finds. Use `--param model=` to choose. These can be set too:
+It picks Z-Image Turbo if it's there, or else the first file. Use `--param model=` to choose. These can be set too:
 
 | Setting | Works with | Unless you set it |
 | --- | --- | --- |
-| `width`, `height` | all | 1536 by 1024 for FLUX.2, otherwise 1024 by 1024 (use 512 for Stable Diffusion 1.5) |
+| `width`, `height` | all | 1536 by 1024 for Z-Image Turbo, otherwise 1024 by 1024 (use 512 for Stable Diffusion 1.5) |
 | `seed` | all | random |
-| `steps` | all but Wan 2.2 | 50 for FLUX.2, otherwise 20 |
-| `guidance` | FLUX.2 | 4; lower follows the description less strictly |
-| `cfg`, `avoid` (what should not be in the picture) | single-file models | 7, nothing |
+| `steps`, `cfg` | single-file models | 20, 7 |
+| `avoid` (what should not be in the picture) | single-file models | nothing |
 
 `--save` puts the picture in a folder on the computer you ask from. Add `--vram` only if more than
 one computer has ComfyUI. Models that you left loaded in ComfyUI count as used memory, so a job
-that asks for a lot would wait for you to unload them. Video isn't supported yet.
+that asks for a lot would wait for you to unload them. Video isn't supported.
 
 If the worker doesn't find ComfyUI, set `HIVE_COMFYUI_PORT` to the port in ComfyUI's address.
 

@@ -22,26 +22,12 @@ LLAMA = ("127.0.0.1", int(os.environ.get("HIVE_LLAMA_PORT", "8080")))
 LLAMA_KEY = os.environ.get("HIVE_LLAMA_KEY", "").strip()  # only ever sent to this computer
 # ComfyUI's usual port, then the one its older desktop app used.
 COMFYUI_PORTS = [int(p) for p in os.environ.get("HIVE_COMFYUI_PORT", "8188,8000").split(",")]
-# What ComfyUI's own Wan 2.2 14B text-to-video template installs, by model folder.
-WAN = "wan2.2"
-WAN_FILES = {
-    "diffusion_models": [
-        "wan2.2_t2v_high_noise_14B_fp8_scaled.safetensors",
-        "wan2.2_t2v_low_noise_14B_fp8_scaled.safetensors",
-    ],
-    "loras": [
-        "wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors",
-        "wan2.2_t2v_lightx2v_4steps_lora_v1.1_low_noise.safetensors",
-    ],
-    "text_encoders": ["umt5_xxl_fp8_e4m3fn_scaled.safetensors"],
-    "vae": ["wan_2.1_vae.safetensors"],
-}
-# The FLUX.2 dev files, by model folder.
-FLUX = "flux.2-dev"
-FLUX_FILES = {
-    "diffusion_models": ["flux2_dev_fp8mixed.safetensors"],
-    "text_encoders": ["mistral_3_small_flux2_fp8.safetensors"],
-    "vae": ["flux2-vae.safetensors"],
+# What ComfyUI's own Z-Image Turbo template installs, by model folder.
+Z_IMAGE = "z-image-turbo"
+Z_IMAGE_FILES = {
+    "diffusion_models": ["z_image_turbo_bf16.safetensors"],
+    "text_encoders": ["qwen_3_4b.safetensors"],
+    "vae": ["ae.safetensors"],
 }
 JOB_TIMEOUT = 3600  # seconds
 
@@ -70,16 +56,6 @@ def _whole(params: dict, name: str, default: int, low: int, high: int) -> int:
         value = low - 1
     if not low <= value <= high:
         raise JobError(f"'{name}' must be a whole number from {low} to {high}.")
-    return value
-
-
-def _number(params: dict, name: str, default: float, low: float, high: float) -> float:
-    try:
-        value = float(params.get(name, default))
-    except (TypeError, ValueError):
-        value = low - 1
-    if not low <= value <= high:
-        raise JobError(f"'{name}' must be a number from {low} to {high}.")
     return value
 
 
@@ -275,87 +251,38 @@ def _refuse(params: dict, model: str, *names: str) -> None:
         raise JobError(f"{model} can't use {' or '.join(unused)}.")
 
 
-def _flux_steps(params: dict, seed: int) -> dict[str, tuple[str, dict]]:
-    """Its makers' own settings: 50 steps, guidance 4, and steps spaced by picture size."""
-    _refuse(params, FLUX, "avoid", "cfg")
-    size = {
-        "width": _whole(params, "width", 1536, 64, 2048) // 16 * 16,
-        "height": _whole(params, "height", 1024, 64, 2048) // 16 * 16,
-    }
+def _z_image_steps(params: dict, seed: int) -> dict[str, tuple[str, dict]]:
+    """Made to run in 8 steps without guidance, so more of either does not help it."""
+    _refuse(params, Z_IMAGE, "avoid", "cfg", "steps")
     return {
-        "1": ("CLIPLoader", {
-            "clip_name": FLUX_FILES["text_encoders"][0], "type": "flux2", "device": "default",
+        "1": ("UNETLoader", {
+            "unet_name": Z_IMAGE_FILES["diffusion_models"][0], "weight_dtype": "default",
         }),
-        "2": ("VAELoader", {"vae_name": FLUX_FILES["vae"][0]}),
-        "3": ("UNETLoader", {
-            "unet_name": FLUX_FILES["diffusion_models"][0], "weight_dtype": "default",
+        "2": ("CLIPLoader", {
+            "clip_name": Z_IMAGE_FILES["text_encoders"][0], "type": "lumina2", "device": "default",
         }),
-        "4": ("CLIPTextEncode", {"clip": ["1", 0], "text": _text(params, "prompt")}),
-        "5": ("FluxGuidance", {"conditioning": ["4", 0], "guidance": _number(params, "guidance", 4, 1, 10)}),
-        "6": ("BasicGuider", {"model": ["3", 0], "conditioning": ["5", 0]}),
-        "7": ("RandomNoise", {"noise_seed": seed}),
-        "8": ("KSamplerSelect", {"sampler_name": "euler"}),
-        "9": ("Flux2Scheduler", {"steps": _whole(params, "steps", 50, 1, 100), **size}),
-        "10": ("EmptyFlux2LatentImage", {**size, "batch_size": 1}),
-        "11": ("SamplerCustomAdvanced", {
-            "noise": ["7", 0], "guider": ["6", 0], "sampler": ["8", 0],
-            "sigmas": ["9", 0], "latent_image": ["10", 0],
-        }),
-        "12": ("VAEDecode", {"samples": ["11", 0], "vae": ["2", 0]}),
-        "13": ("SaveImage", {"images": ["12", 0], "filename_prefix": "hive"}),
-    }
-
-
-def _wan_steps(params: dict, seed: int) -> dict[str, tuple[str, dict]]:
-    """One frame of Wan 2.2 14B video. One model lays the picture out, a second adds detail."""
-    _refuse(params, WAN, "avoid", "steps", "cfg")
-    high, low = WAN_FILES["diffusion_models"]
-    high_speed, low_speed = WAN_FILES["loras"]
-    sampling = {
-        "steps": 8, "cfg": 1.0, "sampler_name": "euler", "scheduler": "simple",
-        "positive": ["4", 0], "negative": ["5", 0],
-    }
-    return {
-        "1": ("CLIPLoader", {
-            "clip_name": WAN_FILES["text_encoders"][0], "type": "wan", "device": "default",
-        }),
-        "2": ("VAELoader", {"vae_name": WAN_FILES["vae"][0]}),
-        "3": ("EmptyHunyuanLatentVideo", {
-            "width": _whole(params, "width", 1024, 64, 2048) // 16 * 16,
+        "3": ("VAELoader", {"vae_name": Z_IMAGE_FILES["vae"][0]}),
+        "4": ("CLIPTextEncode", {"clip": ["2", 0], "text": _text(params, "prompt")}),
+        "5": ("ConditioningZeroOut", {"conditioning": ["4", 0]}),
+        "6": ("EmptySD3LatentImage", {
+            "width": _whole(params, "width", 1536, 64, 2048) // 16 * 16,
             "height": _whole(params, "height", 1024, 64, 2048) // 16 * 16,
-            "length": 1, "batch_size": 1,
+            "batch_size": 1,
         }),
-        "4": ("CLIPTextEncode", {"clip": ["1", 0], "text": _text(params, "prompt")}),
-        "5": ("CLIPTextEncode", {"clip": ["1", 0], "text": ""}),
-        "6": ("UNETLoader", {"unet_name": high, "weight_dtype": "default"}),
-        "7": ("UNETLoader", {"unet_name": low, "weight_dtype": "default"}),
-        "8": ("LoraLoaderModelOnly", {
-            "model": ["6", 0], "lora_name": high_speed, "strength_model": 1.0,
+        "7": ("ModelSamplingAuraFlow", {"model": ["1", 0], "shift": 3.0}),
+        "8": ("KSampler", {
+            "model": ["7", 0], "positive": ["4", 0], "negative": ["5", 0],
+            "latent_image": ["6", 0], "seed": seed, "steps": 8, "cfg": 1.0,
+            "sampler_name": "res_multistep", "scheduler": "simple", "denoise": 1.0,
         }),
-        "9": ("LoraLoaderModelOnly", {
-            "model": ["7", 0], "lora_name": low_speed, "strength_model": 1.0,
-        }),
-        "10": ("ModelSamplingSD3", {"model": ["8", 0], "shift": 5.0}),
-        "11": ("ModelSamplingSD3", {"model": ["9", 0], "shift": 5.0}),
-        "12": ("KSamplerAdvanced", {
-            **sampling, "model": ["10", 0], "latent_image": ["3", 0],
-            "add_noise": "enable", "noise_seed": seed,
-            "start_at_step": 0, "end_at_step": 4, "return_with_leftover_noise": "enable",
-        }),
-        "13": ("KSamplerAdvanced", {
-            **sampling, "model": ["11", 0], "latent_image": ["12", 0],
-            "add_noise": "disable", "noise_seed": 0,
-            "start_at_step": 4, "end_at_step": 10000, "return_with_leftover_noise": "disable",
-        }),
-        "14": ("VAEDecode", {"samples": ["13", 0], "vae": ["2", 0]}),
-        "15": ("SaveImage", {"images": ["14", 0], "filename_prefix": "hive"}),
+        "9": ("VAEDecode", {"samples": ["8", 0], "vae": ["3", 0]}),
+        "10": ("SaveImage", {"images": ["9", 0], "filename_prefix": "hive"}),
     }
 
 
 # Models made of several files: what they need, and how to use them. Best first.
 COMFYUI_SETS: dict[str, tuple[dict[str, list[str]], Callable[[dict, int], dict]]] = {
-    FLUX: (FLUX_FILES, _flux_steps),
-    WAN: (WAN_FILES, _wan_steps),
+    Z_IMAGE: (Z_IMAGE_FILES, _z_image_steps),
 }
 
 
