@@ -54,7 +54,7 @@ nowhere waits, and `status` says why.
 | Job type | What it does |
 | --- | --- |
 | `ping` | Answers with the computer's name. Good for a first test. |
-| `llama-chat` | Asks the model already loaded in that computer's llama.cpp server (`llama-server`), and leaves it loaded. Leave out `--vram`, because the model already has its memory. Set `HIVE_LLAMA_PORT` before starting the worker if the server isn't on port 8080. A server that needs an API key won't work yet. |
+| `llama-chat` | Asks the model already loaded in that computer's llama.cpp server (`llama-server`), and leaves it loaded. Leave out `--vram`, because the model already has its memory. Set `HIVE_LLAMA_PORT` before starting the worker if the server isn't on port 8080. If the server needs an API key, set `HIVE_LLAMA_KEY` to it on that computer. The key is never sent to the hub. |
 | `ollama-generate` | Asks a model in that computer's own [Ollama](https://ollama.com). It goes only to computers that have the model, and the model is unloaded afterwards. |
 | `comfyui-image` | Makes a picture in that computer's own [ComfyUI](https://www.comfy.org/download) and sends it back. It goes only to computers that have the model. |
 

@@ -110,12 +110,22 @@ class FakeComfyUI(FakeOllama):
 
 class FakeLlama(FakeOllama):
     owner = "llamacpp"
+    key = ""
+
+    def _allowed(self):
+        if self.key and self.headers["Authorization"] != f"Bearer {self.key}":
+            self._send(401, {"error": {"code": 401, "message": "Invalid API Key"}})
+            return False
+        return True
 
     def do_GET(self):
-        self._send(200, {"object": "list", "data": [{"id": "qwen.gguf", "owned_by": self.owner}]})
+        if self._allowed():
+            self._send(200, {"object": "list", "data": [{"id": "qwen.gguf", "owned_by": self.owner}]})
 
     def do_POST(self):
         asked = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if not self._allowed():
+            return
         question = asked["messages"][0]["content"]
         if question == "too long":
             return self._send(400, {"error": {"code": 400, "message": "exceeds the context"}})
@@ -127,7 +137,7 @@ class JobsTest(unittest.TestCase):
     def setUp(self):
         # Never touch apps that really run on the computer doing the tests.
         for name, value in (("OLLAMA", ("127.0.0.1", 1)), ("LLAMA", ("127.0.0.1", 1)),
-                            ("COMFYUI_PORTS", [])):
+                            ("LLAMA_KEY", ""), ("COMFYUI_PORTS", [])):
             patch = mock.patch.object(jobs, name, value)
             patch.start()
             self.addCleanup(patch.stop)
@@ -153,6 +163,15 @@ class JobsTest(unittest.TestCase):
         self.assertEqual(jobs.llama_chat({"prompt": "hi"}), {"response": "hi!", "ended": "stop"})
         with self.assertRaisesRegex(jobs.JobError, "exceeds the context"):
             jobs.llama_chat({"prompt": "too long"})
+
+    def test_llama_with_a_key(self):
+        jobs.LLAMA = self.serve(FakeLlama).server_address
+        with mock.patch.object(FakeLlama, "key", "k"):
+            with self.assertRaisesRegex(jobs.JobError, "Invalid API Key"):
+                jobs.llama_chat({"prompt": "hi"})
+            jobs.LLAMA_KEY = "k"
+            self.assertIn("llama-chat", jobs.offered_jobs())
+            self.assertEqual(jobs.llama_chat({"prompt": "hi"})["response"], "hi!")
 
     def test_another_app_on_the_same_port_is_not_taken_for_llama(self):
         jobs.LLAMA = self.serve(FakeLlama).server_address

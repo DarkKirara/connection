@@ -19,6 +19,7 @@ from urllib.parse import urlencode
 
 OLLAMA = ("127.0.0.1", 11434)
 LLAMA = ("127.0.0.1", int(os.environ.get("HIVE_LLAMA_PORT", "8080")))
+LLAMA_KEY = os.environ.get("HIVE_LLAMA_KEY", "").strip()  # only ever sent to this computer
 # ComfyUI's usual port, then the one its older desktop app used.
 COMFYUI_PORTS = [int(p) for p in os.environ.get("HIVE_COMFYUI_PORT", "8188,8000").split(",")]
 JOB_TIMEOUT = 3600  # seconds
@@ -52,12 +53,19 @@ def _whole(params: dict, name: str, default: int, low: int, high: int) -> int:
 
 
 def _local(
-    address: tuple[str, int], method: str, path: str, body: dict | None, timeout: float
+    address: tuple[str, int],
+    method: str,
+    path: str,
+    body: dict | None,
+    timeout: float,
+    key: str = "",
 ) -> tuple[int, bytes]:
     """Ask an app on this computer."""
     connection = http.client.HTTPConnection(*address, timeout=timeout)
     try:
         headers = {"Content-Type": "application/json"} if body is not None else {}
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
         connection.request(
             method, path, json.dumps(body) if body is not None else None, headers
         )
@@ -100,7 +108,7 @@ def _ollama_models() -> list[str]:
 
 
 def _llama(method: str, path: str, body: dict | None = None, timeout: float = 5) -> dict:
-    status, content = _local(LLAMA, method, path, body, timeout)
+    status, content = _local(LLAMA, method, path, body, timeout, LLAMA_KEY)
     try:
         reply = json.loads(content)
     except ValueError:
