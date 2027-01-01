@@ -80,7 +80,7 @@ class FakeComfyUI(FakeOllama):
         if url.path == "/models/checkpoints":
             self._send(200, ["sdxl.safetensors", "broken.safetensors"])
         elif url.path.startswith("/models/"):
-            self._send(200, self.server.wan.get(url.path.split("/")[2], []))
+            self._send(200, self.server.folders.get(url.path.split("/")[2], []))
         elif url.path == "/history/job-1":
             self.server.looks += 1
             if self.server.looks < 2:
@@ -152,7 +152,7 @@ class JobsTest(unittest.TestCase):
 
     def comfyui(self):
         server = self.serve(FakeComfyUI)
-        server.wan = {}
+        server.folders = {}
         jobs.COMFYUI_PORTS = [1, server.server_port]  # nothing answers at the first
         return server
 
@@ -202,9 +202,9 @@ class JobsTest(unittest.TestCase):
 
     def test_comfyui_uses_wan_when_all_its_files_are_there(self):
         server = self.comfyui()
-        server.wan = {**jobs.WAN_FILES, "vae": []}
+        server.folders = {**jobs.WAN_FILES, "vae": []}
         self.assertNotIn("wan2.2", jobs.offered_jobs()["comfyui-image"]["model"])
-        server.wan = jobs.WAN_FILES
+        server.folders = jobs.WAN_FILES
         self.assertEqual(jobs.offered_jobs()["comfyui-image"]["model"][:2], [None, "wan2.2"])
         with mock.patch("hive.jobs.time.sleep"):
             made = jobs.comfyui_image({"prompt": "a cat", "seed": "5"})
@@ -214,6 +214,22 @@ class JobsTest(unittest.TestCase):
         self.assertEqual(server.workflow["4"]["inputs"]["text"], "a cat")
         self.assertEqual(server.workflow["12"]["inputs"]["noise_seed"], 5)
         self.assert_links_work(server.workflow)
+
+    def test_comfyui_prefers_flux_but_can_still_be_told_to_use_wan(self):
+        server = self.comfyui()
+        server.folders = {folder: jobs.WAN_FILES.get(folder, []) + jobs.FLUX_FILES.get(folder, [])
+                          for folder in {*jobs.WAN_FILES, *jobs.FLUX_FILES}}
+        self.assertEqual(jobs.offered_jobs()["comfyui-image"]["model"][:3],
+                         [None, "flux.2-dev", "wan2.2"])
+        with mock.patch("hive.jobs.time.sleep"):
+            made = jobs.comfyui_image({"prompt": "a cat", "seed": "5", "width": "770"})
+            self.assertEqual(made.result, {"model": "flux.2-dev", "seed": 5})
+            self.assertEqual(server.workflow["4"]["inputs"]["text"], "a cat")
+            self.assertEqual(server.workflow["7"]["inputs"]["noise_seed"], 5)
+            self.assertEqual(server.workflow["9"]["inputs"]["width"], 768)
+            self.assert_links_work(server.workflow)
+            made = jobs.comfyui_image({"prompt": "a cat", "model": "wan2.2"})
+            self.assertEqual(made.result["model"], "wan2.2")
 
     def test_comfyui_problems_are_explained(self):
         server = self.comfyui()

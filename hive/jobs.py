@@ -36,6 +36,13 @@ WAN_FILES = {
     "text_encoders": ["umt5_xxl_fp8_e4m3fn_scaled.safetensors"],
     "vae": ["wan_2.1_vae.safetensors"],
 }
+# The FLUX.2 dev files, by model folder.
+FLUX = "flux.2-dev"
+FLUX_FILES = {
+    "diffusion_models": ["flux2_dev_fp8mixed.safetensors"],
+    "text_encoders": ["mistral_3_small_flux2_fp8.safetensors"],
+    "vae": ["flux2-vae.safetensors"],
+}
 JOB_TIMEOUT = 3600  # seconds
 
 
@@ -182,14 +189,16 @@ def _comfyui_files(port: int, folder: str) -> list[str] | None:
 
 
 def _comfyui_models() -> list[str]:
-    """The image models, best first. Wan 2.2 is several files, offered as one model."""
+    """The image models, best first. Those made of several files are offered as one."""
     for port in COMFYUI_PORTS:
         if (names := _comfyui_files(port, "checkpoints")) is not None:
-            has_wan = all(
-                set(files) <= set(_comfyui_files(port, folder) or [])
-                for folder, files in WAN_FILES.items()
-            )
-            return [WAN, *names] if has_wan else names
+            folders = {folder for files, _ in COMFYUI_SETS.values() for folder in files}
+            there = {folder: set(_comfyui_files(port, folder) or []) for folder in folders}
+            whole = [
+                name for name, (files, _) in COMFYUI_SETS.items()
+                if all(set(needed) <= there[folder] for folder, needed in files.items())
+            ]
+            return whole + names
     return []
 
 
@@ -202,7 +211,10 @@ def comfyui_image(params: dict) -> Output:
     else:
         raise JobError("ComfyUI is not running on this computer, or has no image model.")
     seed = _whole(params, "seed", random.getrandbits(32), 0, 2**64 - 1)
-    steps = _wan_steps(params, seed) if model == WAN else _checkpoint_steps(params, model, seed)
+    if model in COMFYUI_SETS:
+        steps = COMFYUI_SETS[model][1](params, seed)
+    else:
+        steps = _checkpoint_steps(params, model, seed)
     workflow = {key: {"class_type": kind, "inputs": values} for key, (kind, values) in steps.items()}
     try:
         job_id = json.loads(_comfyui("POST", "/prompt", {"prompt": workflow}))["prompt_id"]
@@ -248,10 +260,44 @@ def _checkpoint_steps(params: dict, model: str, seed: int) -> dict[str, tuple[st
     }
 
 
+def _refuse(params: dict, model: str, *names: str) -> None:
+    if unused := sorted(set(names) & params.keys()):
+        raise JobError(f"{model} can't use {' or '.join(unused)}.")
+
+
+def _flux_steps(params: dict, seed: int) -> dict[str, tuple[str, dict]]:
+    _refuse(params, FLUX, "avoid", "cfg")
+    size = {
+        "width": _whole(params, "width", 1024, 64, 2048) // 16 * 16,
+        "height": _whole(params, "height", 1024, 64, 2048) // 16 * 16,
+    }
+    return {
+        "1": ("CLIPLoader", {
+            "clip_name": FLUX_FILES["text_encoders"][0], "type": "flux2", "device": "default",
+        }),
+        "2": ("VAELoader", {"vae_name": FLUX_FILES["vae"][0]}),
+        "3": ("UNETLoader", {
+            "unet_name": FLUX_FILES["diffusion_models"][0], "weight_dtype": "default",
+        }),
+        "4": ("CLIPTextEncode", {"clip": ["1", 0], "text": _text(params, "prompt")}),
+        "5": ("FluxGuidance", {"conditioning": ["4", 0], "guidance": 4.0}),
+        "6": ("BasicGuider", {"model": ["3", 0], "conditioning": ["5", 0]}),
+        "7": ("RandomNoise", {"noise_seed": seed}),
+        "8": ("KSamplerSelect", {"sampler_name": "euler"}),
+        "9": ("Flux2Scheduler", {"steps": _whole(params, "steps", 20, 1, 100), **size}),
+        "10": ("EmptyFlux2LatentImage", {**size, "batch_size": 1}),
+        "11": ("SamplerCustomAdvanced", {
+            "noise": ["7", 0], "guider": ["6", 0], "sampler": ["8", 0],
+            "sigmas": ["9", 0], "latent_image": ["10", 0],
+        }),
+        "12": ("VAEDecode", {"samples": ["11", 0], "vae": ["2", 0]}),
+        "13": ("SaveImage", {"images": ["12", 0], "filename_prefix": "hive"}),
+    }
+
+
 def _wan_steps(params: dict, seed: int) -> dict[str, tuple[str, dict]]:
     """One frame of Wan 2.2 14B video. One model lays the picture out, a second adds detail."""
-    if unused := {"avoid", "steps", "cfg"} & params.keys():
-        raise JobError(f"Wan 2.2 in its fast mode can't use {' or '.join(sorted(unused))}.")
+    _refuse(params, WAN, "avoid", "steps", "cfg")
     high, low = WAN_FILES["diffusion_models"]
     high_speed, low_speed = WAN_FILES["loras"]
     sampling = {
@@ -293,6 +339,13 @@ def _wan_steps(params: dict, seed: int) -> dict[str, tuple[str, dict]]:
         "14": ("VAEDecode", {"samples": ["13", 0], "vae": ["2", 0]}),
         "15": ("SaveImage", {"images": ["14", 0], "filename_prefix": "hive"}),
     }
+
+
+# Models made of several files: what they need, and how to use them. Best first.
+COMFYUI_SETS: dict[str, tuple[dict[str, list[str]], Callable[[dict, int], dict]]] = {
+    FLUX: (FLUX_FILES, _flux_steps),
+    WAN: (WAN_FILES, _wan_steps),
+}
 
 
 def _comfyui_wait(job_id: str, every: float = 1) -> dict:

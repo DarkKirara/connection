@@ -61,16 +61,19 @@ nowhere waits, and `status` says why.
 ### Pictures
 
 On each computer that should make pictures, install ComfyUI and keep it open. The worker notices
-within 30 seconds. It can use either of these:
+within 30 seconds. It can use any of these:
 
+- **FLUX.2 dev**, called `flux.2-dev`. It needs `flux2_dev_fp8mixed.safetensors` in ComfyUI's
+  `models/diffusion_models` folder, `mistral_3_small_flux2_fp8.safetensors` in `text_encoders` and
+  `flux2-vae.safetensors` in `vae`. Its licence is for non-commercial use.
 - **Wan 2.2 14B**, if ComfyUI's own "Wan 2.2 14B Text to Video" template works there, including
   its fast mode. The hub uses those same files to make a single frame, and calls it `wan2.2`.
 - **Any image model that is one file**, such as SDXL, in ComfyUI's `models/checkpoints` folder.
   Its name is the file name.
 
-It picks Wan 2.2 if it's there, or else the first file. Use `--param model=` to choose. You can
-also set `width`, `height` (1024 unless set) and `seed`, and for single-file models `avoid` (what
-should not be in the picture), `steps` and `cfg`. Stable Diffusion 1.5 needs 512 by 512.
+It picks the first of these that it finds. Use `--param model=` to choose. You can
+also set `width`, `height` (1024 unless set) and `seed`, `steps` for all but Wan 2.2, and for
+single-file models `avoid` (what should not be in the picture) and `cfg`. Stable Diffusion 1.5 needs 512 by 512.
 
 `--save` puts the picture in a folder on the computer you ask from. Add `--vram` only if more than
 one computer has ComfyUI. Models that you left loaded in ComfyUI count as used memory, so a job
