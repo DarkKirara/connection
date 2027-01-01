@@ -11,6 +11,7 @@ import os
 import threading
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -40,6 +41,7 @@ class Job:
     result: object = None
     error: str | None = None
     created: float = field(default_factory=time.time)
+    files: list[str] = field(default_factory=list)  # their names in the hub's results folder
 
     @property
     def active(self) -> bool:
@@ -70,15 +72,17 @@ class Worker:
 
 
 class Scheduler:
-    def __init__(self, state_file: Path | None = None, clock=time.monotonic):
+    def __init__(self, folder: Path, clock=time.monotonic):
         self._clock = clock
         self._started = clock()
-        self._state_file = state_file
+        self._state_file = folder / "jobs.json"
+        self._results = folder / "results"
+        self._results.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self.workers: dict[str, Worker] = {}
         self.jobs: dict[str, Job] = {}
-        if state_file and state_file.exists():
-            saved = json.loads(state_file.read_text(encoding="utf-8"))
+        if self._state_file.exists():
+            saved = json.loads(self._state_file.read_text(encoding="utf-8"))
             self.jobs = {item["id"]: Job(**item) for item in saved}
 
     # What people ask for
@@ -95,6 +99,12 @@ class Scheduler:
         with self._lock:
             self._update()
             return self._describe(self._find(job_id))
+
+    def file(self, job_id: str, name: str) -> bytes:
+        with self._lock:
+            if name not in self._find(job_id).files:
+                raise Refused(404, f"Job '{job_id}' has no file '{name}'.")
+            return (self._results / name).read_bytes()
 
     def cancel(self, job_id: str) -> dict:
         with self._lock:
@@ -158,12 +168,24 @@ class Scheduler:
                     return {"id": job.id, "type": job.type, "params": job.params}
             return None
 
-    def finish(self, worker: str, job_id: str, result: object, error: str | None) -> bool:
+    def finish(
+        self,
+        worker: str,
+        job_id: str,
+        result: object,
+        error: str | None,
+        files: Sequence[tuple[str, bytes]] = (),
+    ) -> bool:
         """Record an outcome. False if the job has since gone to another worker."""
         with self._lock:
             job = self.jobs.get(job_id)
             if not job or job.worker != worker or not (job.active or job.state == QUEUED):
                 return False
+            # Named here, not by the worker, so that a name can't point somewhere else.
+            for number, (kind, content) in enumerate(files, 1):
+                name = f"{job.id}-{number}.{kind}"
+                (self._results / name).write_bytes(content)
+                job.files.append(name)
             job.state = FAILED if error else DONE
             job.result, job.error = result, error
             self._forget_old()
@@ -234,12 +256,10 @@ class Scheduler:
     def _forget_old(self) -> None:
         over = [j.id for j in self.jobs.values() if not j.active and j.state != QUEUED]
         for job_id in over[:-KEEP_FINISHED]:
-            del self.jobs[job_id]
+            for name in self.jobs.pop(job_id).files:
+                (self._results / name).unlink(missing_ok=True)
 
     def _save(self) -> None:
-        if not self._state_file:
-            return
-        self._state_file.parent.mkdir(parents=True, exist_ok=True)
         temporary = self._state_file.with_suffix(".tmp")
         text = json.dumps([asdict(job) for job in self.jobs.values()])
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

@@ -6,6 +6,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
+from urllib.parse import parse_qs, urlsplit
 
 from hive import jobs
 from hive.auth import load_secret, save_secret
@@ -70,7 +71,92 @@ class FakeOllama(BaseHTTPRequestHandler):
         pass
 
 
+class FakeComfyUI(FakeOllama):
+    """Answers like ComfyUI, and needs two looks at the history before a picture is ready."""
+
+    def do_GET(self):
+        url = urlsplit(self.path)
+        if url.path == "/models/checkpoints":
+            self._send(200, ["sdxl.safetensors", "broken.safetensors"])
+        elif url.path == "/history/job-1":
+            self.server.looks += 1
+            if self.server.looks < 2:
+                return self._send(200, {})
+            model = self.server.workflow["4"]["inputs"]["ckpt_name"]
+            if model == "broken.safetensors":
+                messages = [["execution_start", {}],
+                            ["execution_error", {"exception_message": "out of memory"}]]
+                status = {"status_str": "error", "completed": False, "messages": messages}
+                return self._send(200, {"job-1": {"outputs": {}, "status": status}})
+            image = {"filename": "hive 1.png", "subfolder": "", "type": "output"}
+            status = {"status_str": "success", "completed": True, "messages": []}
+            self._send(200, {"job-1": {"outputs": {"9": {"images": [image]}}, "status": status}})
+        elif url.path == "/view" and parse_qs(url.query)["filename"] == ["hive 1.png"]:
+            self._send(200, "picture")
+        else:
+            self._send(404, {})
+
+    def do_POST(self):
+        asked = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/free":
+            self.server.freed = asked
+            return self._send(200, None)
+        self.server.workflow, self.server.looks = asked["prompt"], 0
+        if asked["prompt"]["6"]["inputs"]["text"] == "refuse":
+            return self._send(400, {"error": {"message": "bad workflow"}, "node_errors": {}})
+        self._send(200, {"prompt_id": "job-1", "number": 1})
+
+
 class JobsTest(unittest.TestCase):
+    def setUp(self):
+        # Never touch apps that really run on the computer doing the tests.
+        for name, value in (("OLLAMA", ("127.0.0.1", 1)), ("COMFYUI_PORTS", [])):
+            patch = mock.patch.object(jobs, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def comfyui(self):
+        server = HTTPServer(("127.0.0.1", 0), FakeComfyUI)
+        threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        jobs.COMFYUI_PORTS = [1, server.server_port]  # nothing answers at the first
+        return server
+
+    def test_comfyui_makes_a_picture(self):
+        server = self.comfyui()
+        self.assertEqual(jobs.offered_jobs()["comfyui-image"],
+                         {"model": ["sdxl.safetensors", "broken.safetensors"]})
+        with mock.patch("hive.jobs.time.sleep"):
+            made = jobs.comfyui_image({"model": "sdxl.safetensors", "prompt": "a cat",
+                                       "width": "770", "seed": "5"})
+        self.assertEqual(made.result, {"seed": 5})
+        self.assertEqual(made.files, [("png", b'"picture"')])
+        self.assertEqual(server.workflow["6"]["inputs"]["text"], "a cat")
+        self.assertEqual(server.workflow["5"]["inputs"]["width"], 768)
+        self.assertEqual(server.freed, {"unload_models": True, "free_memory": True})
+        for node in server.workflow.values():  # every link leads to a step that exists
+            for value in node["inputs"].values():
+                if isinstance(value, list):
+                    self.assertIn(value[0], server.workflow)
+
+    def test_comfyui_problems_are_explained(self):
+        server = self.comfyui()
+        good = {"model": "sdxl.safetensors", "prompt": "a cat"}
+        with mock.patch("hive.jobs.time.sleep"):
+            for change, message in (
+                ({"model": "broken.safetensors"}, "out of memory"),
+                ({"prompt": "refuse"}, "bad workflow"),
+                ({"steps": "many"}, "steps"),
+                ({"width": "99999"}, "width"),
+            ):
+                with self.subTest(change), self.assertRaisesRegex(jobs.JobError, message):
+                    jobs.comfyui_image(good | change)
+        self.assertTrue(server.freed)
+        jobs.COMFYUI_PORTS = []
+        with self.assertRaisesRegex(jobs.JobError, "not running"):
+            jobs.comfyui_image(good)
+
     def test_ollama(self):
         server = HTTPServer(("127.0.0.1", 0), FakeOllama)
         threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
@@ -89,5 +175,6 @@ class JobsTest(unittest.TestCase):
             self.assertEqual(jobs.offered_jobs(), {"ping": {}})
 
     def test_every_offered_job_has_a_handler(self):
-        with mock.patch.object(jobs, "_ollama_models", return_value=["m"]):
+        with (mock.patch.object(jobs, "_ollama_models", return_value=["m"]),
+              mock.patch.object(jobs, "_comfyui_models", return_value=["m"])):
             self.assertEqual(set(jobs.offered_jobs()), set(jobs.HANDLERS))

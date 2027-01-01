@@ -2,18 +2,20 @@
 
 import http.client
 import json
+import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from hive.auth import sign_request
-from hive.cli import format_status
+from hive.cli import format_status, show_job
 from hive.client import HubClient, HubError
 from hive.hub import HubServer, is_private
-from hive.jobs import JobError
+from hive.jobs import JobError, Output
 from hive.scheduler import Scheduler
-from hive.worker import MAX_RESULT, WorkerLoop
+from hive.worker import MAX_FILES, MAX_RESULT, WorkerLoop
 
 SECRET = b"s" * 32
 GB = 1024
@@ -36,7 +38,10 @@ def crash(params):
 
 class NetworkTest(unittest.TestCase):
     def setUp(self):
-        self.server = HubServer(("127.0.0.1", 0), SECRET, Scheduler())
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.server = HubServer(("127.0.0.1", 0), SECRET, Scheduler(self.folder / "hub"))
         threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
@@ -95,6 +100,19 @@ class NetworkTest(unittest.TestCase):
             self.assertIn(message, job["error"])
         self.assertEqual(self.finished(self.submit())["result"], "a")
 
+    def test_files_come_back_from_the_computer_that_made_them(self):
+        picture = bytes(range(256)) * (MAX_FILES // 256)  # the largest that is allowed
+        self.join("a", 12, 32, draw=lambda params: Output({"seed": 1}, [("png", picture)]),
+                  huge=lambda params: Output(None, [("png", picture + b"!")]))
+        job = self.finished(self.submit("draw"))
+        self.assertEqual((job["state"], job["result"]), ("done", {"seed": 1}))
+        with mock.patch("builtins.print"):
+            show_job(self.client, job, str(self.folder / "mine"))
+        self.assertEqual((self.folder / "mine" / f"{job['id']}-1.png").read_bytes(), picture)
+        self.assertIn("too large", self.finished(self.submit("huge"))["error"])
+        with self.assertRaisesRegex(HubError, "no file"):
+            self.client.call("/file", id=job["id"], name="../jobs.json")
+
     def test_wrong_secret_is_refused(self):
         with self.assertRaisesRegex(HubError, "different shared secret"):
             self.connect(b"x" * 32).call("/status")
@@ -125,6 +143,8 @@ class NetworkTest(unittest.TestCase):
             ("/submit", {"type": "where", "params": []}),
             ("/job", {"id": "missing"}),
             ("/nowhere", {}),
+            ("/finish", {"files": [{"kind": "../x", "data": ""}]}),
+            ("/finish", {"files": [{"kind": "png", "data": "not base64!"}]}),
         ):
             with self.subTest(path=path, data=data):
                 body = json.dumps(data).encode()
@@ -142,7 +162,7 @@ class NetworkTest(unittest.TestCase):
         for address in ("8.8.8.8", "172.32.0.1", "203.0.113.1", "nonsense"):
             self.assertFalse(is_private(address), address)
         with self.assertRaises(ValueError):
-            HubServer(("203.0.113.1", 0), SECRET, Scheduler())
+            HubServer(("203.0.113.1", 0), SECRET, self.server.scheduler)
         with mock.patch("hive.hub.is_private", return_value=False):
             with self.assertRaises(HubError):
                 self.client.call("/status")

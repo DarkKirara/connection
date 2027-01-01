@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import threading
 import time
@@ -9,12 +10,13 @@ import uuid
 from collections.abc import Callable
 
 from .client import HubClient, HubError
-from .jobs import HANDLERS, JobError, offered_jobs
+from .jobs import HANDLERS, JobError, Output, offered_jobs
 from .machine import read_machine
 
 POLL_SECONDS = 3
 OFFERS_SECONDS = 30
 MAX_RESULT = 1024 * 1024
+MAX_FILES = 16 * 1024 * 1024  # all files of one job together
 
 
 class WorkerLoop:
@@ -65,14 +67,21 @@ class WorkerLoop:
 
     def _run(self, job: dict) -> None:
         handler = self._handlers.get(job["type"])
-        outcome: dict = {"result": None, "error": None}
+        outcome: dict = {"result": None, "error": None, "files": []}
         try:
             if not handler:
                 raise JobError(f"This computer has no job type '{job['type']}'.")
-            result = handler(job["params"])
+            made = handler(job["params"])
+            result, files = (made.result, made.files) if isinstance(made, Output) else (made, [])
             if len(json.dumps(result)) > MAX_RESULT:
                 raise JobError("The result is over 1 MB, which is too large to send.")
+            if sum(len(content) for _, content in files) > MAX_FILES:
+                raise JobError("The files are over 16 MB, which is too large to send.")
             outcome["result"] = result
+            outcome["files"] = [
+                {"kind": kind, "data": base64.b64encode(content).decode()}
+                for kind, content in files
+            ]
         except JobError as problem:
             outcome["error"] = str(problem)
         except Exception as problem:  # a broken job must not stop the worker

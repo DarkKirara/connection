@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from hive.scheduler import MAX_ATTEMPTS, OFFLINE_AFTER, Refused, Scheduler, Worker
 
@@ -26,7 +27,10 @@ SMALL, BIG = ("small", 12, 32), ("big", 32, 64)
 class SchedulerTest(unittest.TestCase):
     def setUp(self):
         self.clock = Clock()
-        self.hub = Scheduler(clock=self.clock)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.hub = Scheduler(self.folder, self.clock)
 
     def submit(self, vram=0, ram=0, **params):
         return self.hub.submit("ping", params, vram * GB, ram * GB)
@@ -129,13 +133,20 @@ class SchedulerTest(unittest.TestCase):
             self.hub.cancel(self.submit()["id"])
 
     def test_jobs_survive_a_hub_restart(self):
-        with tempfile.TemporaryDirectory() as folder:
-            file = Path(folder) / "jobs.json"
-            self.hub = Scheduler(file, self.clock)
-            self.poll(SMALL)
-            running, waiting = self.submit(), self.submit()
-            self.poll(SMALL, running=running["id"])
-            self.hub = Scheduler(file, self.clock)
-            self.poll(SMALL, running=running["id"])
-            self.assertEqual(self.hub.job(running["id"])["state"], "running")
-            self.assertEqual(self.hub.job(waiting["id"])["state"], "queued")
+        self.poll(SMALL)
+        running, waiting = self.submit(), self.submit()
+        self.poll(SMALL, running=running["id"])
+        self.hub = Scheduler(self.folder, self.clock)
+        self.poll(SMALL, running=running["id"])
+        self.assertEqual(self.hub.job(running["id"])["state"], "running")
+        self.assertEqual(self.hub.job(waiting["id"])["state"], "queued")
+
+    def test_files_are_dropped_with_their_old_job(self):
+        self.poll(SMALL)
+        with mock.patch("hive.scheduler.KEEP_FINISHED", 1):
+            first = self.submit()
+            self.hub.finish("small", first["id"], None, None, [("png", b"1")])
+            second = self.submit()
+            self.hub.finish("small", second["id"], None, None, [("png", b"2")])
+        kept = [path.name for path in (self.folder / "results").iterdir()]
+        self.assertEqual(kept, [f"{second['id']}-1.png"])

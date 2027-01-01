@@ -43,6 +43,7 @@ Add `--hub http://HUB-ADDRESS:8765` to each of these, or set `HIVE_HUB` to that 
     python -m hive status
     python -m hive submit ping --wait
     python -m hive submit ollama-generate --vram 20GB --wait --param model=MODEL --param prompt="Hello"
+    python -m hive submit comfyui-image --vram 10GB --save pictures --param model=MODEL --param prompt="A lighthouse at dusk"
     python -m hive job JOB-ID
     python -m hive cancel JOB-ID
 
@@ -53,6 +54,21 @@ nowhere waits, and `status` says why.
 | --- | --- |
 | `ping` | Answers with the computer's name. Good for a first test. |
 | `ollama-generate` | Asks a model in that computer's own [Ollama](https://ollama.com). It goes only to computers that have the model, and the model is unloaded afterwards. |
+| `comfyui-image` | Makes a picture in that computer's own [ComfyUI](https://www.comfy.org/download) and sends it back. It goes only to computers that have the model. |
+
+### Pictures
+
+On each computer that should make pictures, install ComfyUI, put an image model in its
+`models/checkpoints` folder ([ComfyUI's guide](https://docs.comfy.org/get_started/first_generation)
+has one to start with), and keep ComfyUI open. The worker notices within 30 seconds.
+`--param model=` is the model's file name.
+
+Besides `model` and `prompt` you can set `avoid` (what should not be in the picture), `width`
+and `height` (1024 unless set; use 512 for Stable Diffusion 1.5), `steps`, `cfg` and `seed`.
+`--save` puts the picture in a folder on the computer you ask from. It works only with models
+that come as one checkpoint file, such as SDXL, and not for video yet.
+
+If the worker doesn't find ComfyUI, set `HIVE_COMFYUI_PORT` to the port in ComfyUI's address.
 
 Workers do only the job types written in `hive/jobs.py`. The hub can't send them commands or
 code. To add a type, write a function there.
@@ -63,8 +79,8 @@ code. To add a type, write a function there.
 - If a computer drops out, its job moves to another after 20 seconds, up to 3 tries. A job can
   therefore run twice, so job types should be safe to repeat.
 - A running job can't be stopped from the hub. Close that computer's worker instead.
-- The hub keeps its job list, including prompts and results, in `.hive/jobs.json` in your home
-  folder.
+- The hub keeps its job list, including prompts, results and pictures, in the `.hive` folder in
+  your home folder. It drops the oldest once 200 jobs have finished.
 - **Keep it at home.** Only this computer can connect until you pass `--host`, and the hub turns
   away addresses outside private networks. Requests are signed with the secret, which is never
   sent, but they are not encrypted, so others on your network could read prompts and results.

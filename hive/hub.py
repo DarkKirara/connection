@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import ipaddress
 import json
 import re
@@ -12,7 +13,7 @@ from typing import Any
 from .auth import AuthError, ClockError, RequestChecker, sign_response
 from .scheduler import Refused, Scheduler, Worker
 
-MAX_BODY = 2 * 1024 * 1024
+MAX_BODY = 24 * 1024 * 1024  # fits worker.MAX_FILES once it is encoded as text
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 PRIVATE = [
     ipaddress.ip_network(net)
@@ -72,6 +73,19 @@ def _worker(data: dict[str, Any]) -> Worker:
     return Worker(name, instance, cards, _memory(data.get("ram")), offers, 0)
 
 
+def _files(value: Any) -> list[tuple[str, bytes]]:
+    _need(isinstance(value, list) and all(isinstance(file, dict) for file in value),
+          "files must be a list.")
+    files = []
+    for file in value:
+        kind, data = file.get("kind"), file.get("data")
+        _need(isinstance(kind, str) and bool(re.fullmatch("[a-z0-9]{1,5}", kind)),
+              "A file kind is up to 5 small letters or digits, such as png.")
+        _need(isinstance(data, str), "A file needs data.")
+        files.append((kind, base64.b64decode(data, validate=True)))
+    return files
+
+
 def handle(scheduler: Scheduler, path: str, data: dict) -> object:
     if path == "/poll":
         return {"job": scheduler.poll(_worker(data), data.get("running"))}
@@ -79,7 +93,8 @@ def handle(scheduler: Scheduler, path: str, data: dict) -> object:
         error = data.get("error")
         _need(error is None or isinstance(error, str), "error must be text.")
         accepted = scheduler.finish(
-            str(data.get("name")), str(data.get("id")), data.get("result"), error
+            str(data.get("name")), str(data.get("id")), data.get("result"), error,
+            _files(data.get("files", [])),
         )
         return {"accepted": accepted}
     if path == "/submit":
@@ -92,6 +107,9 @@ def handle(scheduler: Scheduler, path: str, data: dict) -> object:
         )
     if path == "/job":
         return scheduler.job(str(data.get("id")))
+    if path == "/file":
+        content = scheduler.file(str(data.get("id")), str(data.get("name")))
+        return {"data": base64.b64encode(content).decode()}
     if path == "/cancel":
         return scheduler.cancel(str(data.get("id")))
     if path == "/status":

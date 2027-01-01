@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import getpass
 import json
 import os
@@ -11,6 +12,7 @@ import re
 import sys
 import threading
 import time
+from pathlib import Path
 
 from .auth import data_dir, load_secret, save_secret
 from .client import HubClient, HubError
@@ -94,15 +96,19 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("status", parents=[remote], help="show the computers and the jobs")
 
     submit = commands.add_parser("submit", parents=[remote], help="send a job")
-    submit.add_argument("type", help="ping or ollama-generate")
+    submit.add_argument("type", help="ping, ollama-generate or comfyui-image")
     submit.add_argument("--param", type=parse_param, action="append", default=[],
                         metavar="NAME=VALUE")
     submit.add_argument("--vram", type=parse_size, default=0, help="video memory needed, e.g. 20GB")
     submit.add_argument("--ram", type=parse_size, default=0, help="memory needed, e.g. 8GB")
     submit.add_argument("--wait", action="store_true", help="wait for the result")
+    submit.add_argument("--save", metavar="FOLDER", help="wait, then save the job's files there")
 
-    for name, text in (("job", "show one job and its result"), ("cancel", "drop a waiting job")):
-        commands.add_parser(name, parents=[remote], help=text).add_argument("id")
+    job = commands.add_parser("job", parents=[remote], help="show one job and its result")
+    job.add_argument("id")
+    job.add_argument("--save", metavar="FOLDER", help="save the job's files there")
+    cancel = commands.add_parser("cancel", parents=[remote], help="drop a waiting job")
+    cancel.add_argument("id")
     return parser
 
 
@@ -117,7 +123,7 @@ def run_secret(args) -> None:
 
 
 def run_hub(args) -> None:
-    scheduler = Scheduler(data_dir() / "jobs.json")
+    scheduler = Scheduler(data_dir())
     with HubServer((args.host, args.port), load_secret(), scheduler) as server:
         print(f"The hub is running on {args.host}:{args.port}. Press Ctrl+C to stop.")
         if args.host.startswith("127."):
@@ -133,8 +139,13 @@ def run_worker(args) -> None:
     loop.run(threading.Event())
 
 
-def show_job(job: dict) -> int:
+def show_job(client: HubClient, job: dict, save: str | None = None) -> int:
     print(json.dumps(job, indent=2, ensure_ascii=False))
+    for name in job["files"] if save else []:
+        path = Path(save or "") / Path(name).name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(base64.b64decode(client.call("/file", id=job["id"], name=name)["data"]))
+        print(f"Saved {path}")
     return 1 if job["state"] in (FAILED, CANCELLED) else 0
 
 
@@ -157,14 +168,16 @@ def main(argv: list[str] | None = None) -> int:
                 job = client.call("/submit", type=args.type, params=dict(args.param),
                                   vram=args.vram, ram=args.ram)
                 print(f"Job {job['id']}: {job['waiting'] or 'sent to ' + job['worker']}")
-                while args.wait and job["state"] not in (DONE, FAILED, CANCELLED):
+                wait = args.wait or args.save
+                while wait and job["state"] not in (DONE, FAILED, CANCELLED):
                     time.sleep(1)
                     job = client.call("/job", id=job["id"])
-                if args.wait:
-                    return show_job(job)
+                if wait:
+                    return show_job(client, job, args.save)
+            elif args.command == "job":
+                show_job(client, client.call("/job", id=args.id), args.save)
             else:
-                job = client.call(f"/{args.command}", id=args.id)
-                show_job(job)
+                show_job(client, client.call("/cancel", id=args.id))
     except KeyboardInterrupt:
         print()
     except (HubError, ValueError, OSError) as error:

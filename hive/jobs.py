@@ -1,21 +1,36 @@
 """The only things a worker will do. The hub can name a job here, never send code.
 
 To add a job type, write a function that takes the job's parameters and returns
-something JSON can hold, then add it to offered_jobs().
+something JSON can hold, then add it to HANDLERS and offered_jobs(). Return Output
+instead if the job makes files.
 """
 
 from __future__ import annotations
 
 import http.client
 import json
+import os
 import platform
+import random
+import time
 from collections.abc import Callable
+from dataclasses import dataclass
+from urllib.parse import urlencode
 
 OLLAMA = ("127.0.0.1", 11434)
+# ComfyUI's usual port, then the one its older desktop app used.
+COMFYUI_PORTS = [int(p) for p in os.environ.get("HIVE_COMFYUI_PORT", "8188,8000").split(",")]
+JOB_TIMEOUT = 3600  # seconds
 
 
 class JobError(Exception):
     """The job could not be done, for a reason worth showing to the person."""
+
+
+@dataclass
+class Output:
+    result: object
+    files: list[tuple[str, bytes]]  # the kind, such as "png", and the contents
 
 
 def _text(params: dict, name: str, default: str | None = None) -> str:
@@ -25,16 +40,37 @@ def _text(params: dict, name: str, default: str | None = None) -> str:
     return value
 
 
-def _ollama(method: str, path: str, body: dict | None = None, timeout: float = 5) -> dict:
-    connection = http.client.HTTPConnection(*OLLAMA, timeout=timeout)
+def _whole(params: dict, name: str, default: int, low: int, high: int) -> int:
     try:
-        connection.request(method, path, json.dumps(body) if body is not None else None)
+        value = int(params.get(name, default))
+    except (TypeError, ValueError):
+        value = low - 1
+    if not low <= value <= high:
+        raise JobError(f"'{name}' must be a whole number from {low} to {high}.")
+    return value
+
+
+def _local(
+    address: tuple[str, int], method: str, path: str, body: dict | None, timeout: float
+) -> tuple[int, bytes]:
+    """Ask an app on this computer."""
+    connection = http.client.HTTPConnection(*address, timeout=timeout)
+    try:
+        headers = {"Content-Type": "application/json"} if body is not None else {}
+        connection.request(
+            method, path, json.dumps(body) if body is not None else None, headers
+        )
         response = connection.getresponse()
-        reply = json.loads(response.read())
+        return response.status, response.read()
     finally:
         connection.close()
-    if response.status != 200:
-        raise JobError(f"Ollama said: {reply.get('error', response.status)}")
+
+
+def _ollama(method: str, path: str, body: dict | None = None, timeout: float = 5) -> dict:
+    status, content = _local(OLLAMA, method, path, body, timeout)
+    reply = json.loads(content)
+    if status != 200:
+        raise JobError(f"Ollama said: {reply.get('error', status)}")
     return reply
 
 
@@ -50,7 +86,7 @@ def ollama_generate(params: dict) -> dict:
         "stream": False,
         "keep_alive": 0,
     }
-    return {"response": _ollama("POST", "/api/generate", body, timeout=3600)["response"]}
+    return {"response": _ollama("POST", "/api/generate", body, timeout=JOB_TIMEOUT)["response"]}
 
 
 def _ollama_models() -> list[str]:
@@ -62,9 +98,104 @@ def _ollama_models() -> list[str]:
     return names + [n.removesuffix(":latest") for n in names if n.endswith(":latest")]
 
 
+def _comfyui(method: str, path: str, body: dict | None = None) -> bytes:
+    status, content = _local(_comfyui_address(), method, path, body, timeout=30)
+    if status != 200:
+        try:
+            reason = json.loads(content)["error"]["message"]
+        except (ValueError, LookupError, TypeError):
+            reason = f"error {status}"
+        raise JobError(f"ComfyUI said: {reason}")
+    return content
+
+
+def _comfyui_address() -> tuple[str, int]:
+    for port in COMFYUI_PORTS:
+        if _checkpoints(port) is not None:
+            return ("127.0.0.1", port)
+    raise JobError("ComfyUI is not running on this computer.")
+
+
+def _checkpoints(port: int) -> list[str] | None:
+    """ComfyUI's image models, or None if what answers at this port is not ComfyUI."""
+    try:
+        status, content = _local(("127.0.0.1", port), "GET", "/models/checkpoints", None, 5)
+        names = json.loads(content) if status == 200 else None
+    except (OSError, http.client.HTTPException, ValueError):
+        return None
+    is_list = isinstance(names, list) and all(isinstance(name, str) for name in names)
+    return names if is_list else None
+
+
+def _comfyui_models() -> list[str]:
+    for port in COMFYUI_PORTS:
+        if (names := _checkpoints(port)) is not None:
+            return names
+    return []
+
+
+def comfyui_image(params: dict) -> Output:
+    """Make one picture in this computer's own ComfyUI, then free the memory."""
+    seed = _whole(params, "seed", random.getrandbits(32), 0, 2**64 - 1)
+    steps = {  # ComfyUI's standard text-to-image workflow. ["4", 1] is output 1 of step 4.
+        "4": ("CheckpointLoaderSimple", {"ckpt_name": _text(params, "model")}),
+        "5": ("EmptyLatentImage", {
+            "width": _whole(params, "width", 1024, 64, 4096) // 8 * 8,
+            "height": _whole(params, "height", 1024, 64, 4096) // 8 * 8,
+            "batch_size": 1,
+        }),
+        "6": ("CLIPTextEncode", {"clip": ["4", 1], "text": _text(params, "prompt")}),
+        "7": ("CLIPTextEncode", {"clip": ["4", 1], "text": _text(params, "avoid", "")}),
+        "3": ("KSampler", {
+            "model": ["4", 0], "positive": ["6", 0], "negative": ["7", 0],
+            "latent_image": ["5", 0], "seed": seed,
+            "steps": _whole(params, "steps", 20, 1, 150),
+            "cfg": _whole(params, "cfg", 7, 1, 30),
+            "sampler_name": "euler", "scheduler": "normal", "denoise": 1,
+        }),
+        "8": ("VAEDecode", {"samples": ["3", 0], "vae": ["4", 2]}),
+        "9": ("SaveImage", {"images": ["8", 0], "filename_prefix": "hive"}),
+    }
+    workflow = {key: {"class_type": kind, "inputs": values} for key, (kind, values) in steps.items()}
+    try:
+        job_id = json.loads(_comfyui("POST", "/prompt", {"prompt": workflow}))["prompt_id"]
+        outputs = _comfyui_wait(job_id)
+        pictures = [image for output in outputs.values() for image in output.get("images", [])]
+        if not pictures:
+            raise JobError("ComfyUI finished without making a picture.")
+        files = []
+        for picture in pictures:
+            where = {key: picture[key] for key in ("filename", "subfolder", "type")}
+            files.append(("png", _comfyui("GET", f"/view?{urlencode(where)}")))
+        return Output({"seed": seed}, files)
+    finally:
+        try:
+            _comfyui("POST", "/free", {"unload_models": True, "free_memory": True})
+        except (OSError, http.client.HTTPException, JobError):
+            pass  # the picture matters more than the tidying up
+
+
+def _comfyui_wait(job_id: str, every: float = 1) -> dict:
+    deadline = time.monotonic() + JOB_TIMEOUT
+    while time.monotonic() < deadline:
+        # A workflow appears in the history once it has ended, well or badly.
+        entry = json.loads(_comfyui("GET", f"/history/{job_id}")).get(job_id)
+        if entry:
+            status = entry.get("status") or {}
+            if status.get("status_str") == "error":
+                details = [data for kind, data in status.get("messages", [])
+                           if kind == "execution_error"]
+                reason = details[0].get("exception_message") if details else "it was stopped"
+                raise JobError(f"ComfyUI could not make the picture: {reason}")
+            return entry["outputs"]
+        time.sleep(every)
+    raise JobError("ComfyUI took over an hour.")
+
+
 HANDLERS: dict[str, Callable[[dict], object]] = {
     "ping": ping,
     "ollama-generate": ollama_generate,
+    "comfyui-image": comfyui_image,
 }
 
 
@@ -73,4 +204,6 @@ def offered_jobs() -> dict[str, dict[str, list[str]]]:
     offered: dict[str, dict[str, list[str]]] = {"ping": {}}
     if models := _ollama_models():
         offered["ollama-generate"] = {"model": models}
+    if models := _comfyui_models():
+        offered["comfyui-image"] = {"model": models}
     return offered
